@@ -1,258 +1,192 @@
-#include <errno.h>
-#include <limits.h>
+#include "protocol.h"
+
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
-#include <zmq.h>
 #include <string.h>
+#include <unistd.h>
 
-
-
-static int find_match(const char *text, size_t text_size, const char *pattern, size_t pattern_size, size_t start)
+typedef struct Worker
 {
-    if (pattern_size == 0 || pattern_size > text_size)
-    {
-        return -1;
-    }
+    void *context;
+    pid_t controller_pid;
+} Worker;
 
-    for (size_t position = start; position <= text_size - pattern_size; position++)
-    {
-        if (memcmp(text + position, pattern, pattern_size) == 0)
-        {
-            return (int)position;
-        }
-    }
-
-    return -1;
-}
-
-
-static char *build_search_result(const char *text, size_t text_size, const char *pattern, size_t pattern_size)
+static int find_positions(FILE *output, const char *text, size_t text_size, const char *pattern, size_t pattern_size)
 {
-    const size_t position_space = 32;
-    size_t capacity = position_space;
-    size_t length = 0;
-
-    char *result = malloc(capacity);
-    if (result == NULL)
+    int found = 0;
+    if (pattern_size > 0 && pattern_size <= text_size)
     {
-        return NULL;
-    }
-
-    int position = find_match(text, text_size, pattern, pattern_size, 0);
-
-    while (position != -1)
-    {
-        if (capacity - length < position_space)
+        for (size_t position = 0; position <= text_size - pattern_size; position++)
         {
-            capacity *= 2;
-            char *new_result = realloc(result, capacity);
-            if (new_result == NULL)
+            size_t i;
+            for (i = 0; i < pattern_size; i++)
             {
-                free(result);
-                return NULL;
+                if (text[position + i] != pattern[i])
+                {
+                    break;
+                }
             }
 
-            result = new_result;
+            if (i == pattern_size)
+            {
+                if (found && fputc(';', output) == EOF)
+                {
+                    return 0;
+                }
+                if (fprintf(output, "%zu", position) < 0)
+                {
+                    return 0;
+                }
+                found = 1;
+            }
         }
-
-        if (length > 0)
-        {
-            result[length] = ';';
-            length++;
-        }
-
-        int written = snprintf(result + length, capacity - length, "%d", position);
-        if (written < 0)
-        {
-            free(result);
-            return NULL;
-        }
-
-        length += (size_t)written;
-        position = find_match(text, text_size, pattern, pattern_size, (size_t)position + 1);
     }
 
-    if (length == 0)
-    {
-        memcpy(result, "-1", sizeof("-1"));
-    }
-
-    return result;
+    return found || fputs("-1", output) != EOF;
 }
 
-
-
-static void send_reply(void *socket_to_parent, zmq_msg_t *sender, const char *reply)
+static void reply(Worker *worker, Message message, MessageType type, const char *data, size_t size)
 {
-    const void *sender_data = zmq_msg_data(sender);
-    size_t sender_size = zmq_msg_size(sender);
-
-    if (zmq_send(socket_to_parent, sender_data, sender_size, ZMQ_SNDMORE) == -1 || zmq_send(socket_to_parent, reply, strlen(reply), 0) == -1)
-    {
-        perror("zmq_send");
-    }
+    message.type = type;
+    message.step--;
+    send_message(worker->context, worker->controller_pid, &message, data, size, NULL, 0);
 }
 
-
-
-
-static void handle_exec(void *socket_to_parent, zmq_msg_t *sender, const char *body, size_t body_size)
+static void search(Worker *worker, Message message, const char *data, size_t size)
 {
-    const char *separator = memchr(body, '\n', body_size);
-    if (separator == NULL)
+    char *result = NULL;
+    size_t result_size = 0;
+    FILE *output = open_memstream(&result, &result_size);
+    int ok = 0;
+
+    if (output != NULL)
     {
-        send_reply(socket_to_parent, sender, "Error: Invalid search request");
-        return;
+        ok = find_positions(output, data, message.text_size, data + message.text_size, size - message.text_size);
+        if (fclose(output) == EOF)
+        {
+            ok = 0;
+        }
     }
 
-    size_t text_size = (size_t)(separator - body);
-    const char *pattern = separator + 1;
-    size_t pattern_size = body_size - text_size - 1;
-
-    char *result = build_search_result(body, text_size, pattern, pattern_size);
-    if (result == NULL)
+    if (ok)
     {
-        send_reply(socket_to_parent, sender, "Error: Could not build search result");
-        return;
+        reply(worker, message, RESULT, result, result_size);
     }
-
-    send_reply(socket_to_parent, sender, result);
+    else
+    {
+        const char error[] = "Could not build search result";
+        reply(worker, message, SEARCH_ERROR, error, sizeof(error) - 1);
+    }
     free(result);
 }
 
-
-
-static int send_exec_request(void *socket_to_worker, const char *text, const char *pattern)
+static void *search_loop(void *arg)
 {
-    const char prefix[] = "EXEC\n";
-    size_t prefix_size = sizeof(prefix) - 1;
-    size_t text_size = strcspn(text, "\r\n");
-    size_t pattern_size = strcspn(pattern, "\r\n");
-    size_t request_size = prefix_size + text_size + 1 + pattern_size;
-
-    char *request = malloc(request_size);
-    if (request == NULL)
+    Worker *worker = arg;
+    void *queue = zmq_socket(worker->context, ZMQ_PULL);
+    if (queue == NULL || zmq_connect(queue, "inproc://search") == -1)
     {
-        return 0;
+        exit(1);
     }
 
-    memcpy(request, prefix, prefix_size);
-    memcpy(request + prefix_size, text, text_size);
-    request[prefix_size + text_size] = '\n';
-    memcpy(request + prefix_size + text_size + 1, pattern, pattern_size);
+    zmq_msg_t frame;
+    zmq_msg_init(&frame);
+    while (zmq_msg_recv(&frame, queue, 0) != -1)
+    {
+        Message message;
+        if (read_message(&frame, &message))
+        {
+            const char *data = zmq_msg_data(&frame);
+            search(worker, message, data + sizeof(message), zmq_msg_size(&frame) - sizeof(message));
+        }
+    }
 
-    int sent = zmq_send(socket_to_worker, request, request_size, ZMQ_DONTWAIT);
-    free(request);
-
-    return sent != -1;
+    zmq_msg_close(&frame);
+    zmq_close(queue);
+    return NULL;
 }
 
-static void handle_exec_command(void *socket_to_root, int root_id, int id)
+static void handle_message(Worker *worker, void *queue, zmq_msg_t *frame)
 {
-    char *text = NULL;
-    char *pattern = NULL;
-    size_t text_capacity = 0;
-    size_t pattern_capacity = 0;
-
-    if (getline(&text, &text_capacity, stdin) == -1 || getline(&pattern, &pattern_capacity, stdin) == -1)
+    Message message;
+    if (!read_message(frame, &message) || message.step == 0 || message.path[message.step] != getpid())
     {
-        free(text);
-        free(pattern);
         return;
     }
 
-    if (socket_to_root == NULL || id != root_id)
-    {
-        printf("Error:%d: Not found\n", id);
-    }
-    else if (!send_exec_request(socket_to_root, text, pattern))
-    {
-        printf("Error:%d: Could not send request\n", id);
-    }
+    const char *data = (const char *)zmq_msg_data(frame) + sizeof(message);
+    size_t size = zmq_msg_size(frame) - sizeof(message);
 
-    free(text);
-    free(pattern);
+    if (message.type == PONG || message.type == RESULT || message.type == SEARCH_ERROR)
+    {
+        message.step--;
+        send_message(worker->context, worker->controller_pid, &message, data, size, NULL, 0);
+    }
+    else if (message.step + 1 < message.path_size)
+    {
+        Message next = message;
+        next.step++;
+        if (!send_message(worker->context, worker->controller_pid, &next, data, size, NULL, 0) && message.type == SEARCH)
+        {
+            const char error[] = "Node is unavailable";
+            reply(worker, message, SEARCH_ERROR, error, sizeof(error) - 1);
+        }
+    }
+    else if (message.type == PING)
+    {
+        reply(worker, message, PONG, NULL, 0);
+    }
+    else if (message.type == SEARCH && message.text_size <= size)
+    {
+        if (zmq_msg_send(frame, queue, ZMQ_DONTWAIT) == -1)
+        {
+            const char error[] = "Search queue is full";
+            reply(worker, message, SEARCH_ERROR, error, sizeof(error) - 1);
+        }
+    }
 }
 
-
-int main(int argc, char *argv[])
+int main(int argc, char **argv)
 {
     if (argc != 2)
     {
-        fprintf(stderr, "Usage: %s <id>\n", argv[0]);
         return 1;
     }
 
-    char *end;
-    errno = 0;
-    long id = strtol(argv[1], &end, 10);
-
-    if (end == argv[1] || *end != '\0' || errno == ERANGE || id < INT_MIN || id > INT_MAX)
+    Worker worker;
+    worker.controller_pid = (pid_t)strtol(argv[1], NULL, 10);
+    worker.context = zmq_ctx_new();
+    if (worker.context == NULL)
     {
-        fprintf(stderr, "Invalid node ID: %s\n", argv[1]);
         return 1;
     }
 
-    char endpoint[64];
-	snprintf(endpoint, sizeof(endpoint), "ipc:///tmp/oslab-worker-%ld.sock", (long)getpid());
+    void *inbox = open_inbox(worker.context, worker.controller_pid, getpid());
+    void *queue = zmq_socket(worker.context, ZMQ_PUSH);
+    if (inbox == NULL || queue == NULL || zmq_bind(queue, "inproc://search") == -1)
+    {
+        return 1;
+    }
 
-	void *context = zmq_ctx_new();
-	if (context == NULL)
-	{
-		perror("zmq_ctx_new");
-		return 1;
-	}
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, search_loop, &worker) != 0)
+    {
+        return 1;
+    }
 
-	void *socket_to_parent = zmq_socket(context, ZMQ_ROUTER);
-	if (socket_to_parent == NULL)
-	{
-		perror("zmq_socket");
-		zmq_ctx_term(context);
-		return 1;
-	}
+    zmq_msg_t frame;
+    zmq_msg_init(&frame);
+    while (zmq_msg_recv(&frame, inbox, 0) != -1)
+    {
+        handle_message(&worker, queue, &frame);
+    }
 
-	if (zmq_bind(socket_to_parent, endpoint) == -1)
-	{
-		perror("zmq_bind");
-		zmq_close(socket_to_parent);
-		zmq_ctx_term(context);
-		return 1;
-	}
-
-	while (1)
-	{
-		zmq_msg_t sender;
-		zmq_msg_t request;
-		zmq_msg_init(&sender);
-		zmq_msg_init(&request);
-
-		if (zmq_msg_recv(&sender, socket_to_parent, 0) == -1 || zmq_msg_recv(&request, socket_to_parent, 0) == -1)
-		{
-			perror("zmq_msg_recv");
-			zmq_msg_close(&request);
-			zmq_msg_close(&sender);
-			break;
-		}
-
-		const char *request_data = zmq_msg_data(&request);
-		size_t request_size = zmq_msg_size(&request);
-
-		if (request_size == 4 && memcmp(request_data, "PING", 4) == 0)
-		{
-			send_reply(socket_to_parent, &sender, "PONG");
-		}
-		else if (request_size >= 5 && memcmp(request_data, "EXEC\n", 5) == 0)
-		{
-			handle_exec(socket_to_parent, &sender, request_data + 5, request_size - 5);
-		}
-
-		zmq_msg_close(&request);
-		zmq_msg_close(&sender);
-	}
-
-	zmq_close(socket_to_parent);
-	zmq_ctx_term(context);
-
+    zmq_ctx_shutdown(worker.context);
+    pthread_join(thread, NULL);
+    zmq_msg_close(&frame);
+    zmq_close(queue);
+    zmq_close(inbox);
+    zmq_ctx_term(worker.context);
     return 0;
 }
